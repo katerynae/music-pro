@@ -1,0 +1,38 @@
+
+[
+    {
+        "title": "Far In Time",
+        "artist": "Mother Mother",
+        "genre": "Інді-рок",
+        "mood": "Енергійний",
+        "album": "Eureka"
+    },
+    {
+        "title": "Place I Call Home",
+        "artist": "Ziferblat",
+        "genre": "Альтернативний рок",
+        "mood": "Меланхолійний",
+        "album": "Сингл (2024)"
+    },
+    {
+        "title": "No Surprises",
+        "artist": "Radiohead",
+        "genre": "Альтернативний рок",
+        "mood": "Спокійний",
+        "album": "OK Computer"
+    },
+    {
+        "title": "Liquid Smooth",
+        "artist": "Mitski",
+        "genre": "Art-pop",
+        "mood": "Меланхолійний",
+        "album": "LUSH"
+    },
+    {
+        "title": "Sweater Weather",
+        "artist": "The Neighbourhood",
+        "genre": "Інді-рок",
+        "mood": "Романтичний",
+        "album": "I Love You."
+    }
+]
