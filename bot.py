@@ -1,439 +1,556 @@
 
 import os
-import json
 import random
+import requests
 import telebot
-from telebot import types
+import html
+
 from dotenv import load_dotenv
-from music_data import artists, similar_artists
+from telebot import types
 
-# ID адміністратора
-ADMIN_ID = 1240998974  # Заміни на свій Telegram ID
+from music_data import music, artists
 
-# Завантаження токена
+
+# Завантаження токена з файлу .env
 load_dotenv()
 TOKEN = os.getenv("BOT_TOKEN")
 
+# Перевірка наявності токена
+if not TOKEN:
+    raise ValueError("Токен не знайдено. Перевір файл .env")
+
+
+# Створення бота
 bot = telebot.TeleBot(TOKEN)
 
-
-# Завантаження бібліотеки пісень
-def load_music():
-    with open("music_data.json", "r", encoding="utf-8") as file:
-        return json.load(file)
+# Зберігання поточної дії кожного користувача
+user_steps = {}
 
 
-music = load_music()
+# Пошук через iTunes API
+def search_itunes(query, entity="song", limit=5):
+    url = "https://itunes.apple.com/search"
+
+    params = {
+        "term": query,
+        "country": "ua",
+        "media": "music",
+        "entity": entity,
+        "limit": limit
+    }
+
+    response = requests.get(url, params=params, timeout=15)
+    response.raise_for_status()
+
+    data = response.json()
+    return data.get("results", [])
 
 
-# Збереження бібліотеки пісень
-def save_music():
-    with open("music_data.json", "w", encoding="utf-8") as file:
-        json.dump(music, file, ensure_ascii=False, indent=4)
+# Пошук пісень конкретного виконавця
+def lookup_artist_songs(artist_id):
+    url = "https://itunes.apple.com/lookup"
+
+    params = {
+        "id": artist_id,
+        "entity": "song",
+        "country": "ua",
+        "limit": 5
+    }
+
+    response = requests.get(url, params=params, timeout=15)
+    response.raise_for_status()
+
+    data = response.json()
+
+    return [
+        item for item in data.get("results", [])
+        if item.get("wrapperType") == "track"
+    ]
+
+
+# Надсилання результату пошуку пісні
+def send_track_result(chat_id, track):
+    title = track.get("trackName", "Невідома пісня")
+    artist = track.get("artistName", "Невідомий виконавець")
+    album = track.get("collectionName", "Невідомий альбом")
+    date = track.get("releaseDate", "Не вказано")[:10]
+    genre = track.get("primaryGenreName", "Не вказано")
+    duration_ms = track.get("trackTimeMillis")
+    apple_link = track.get("trackViewUrl", "")
+    preview_url = track.get("previewUrl", "")
+    artwork = track.get("artworkUrl100", "")
+
+    if duration_ms:
+        total_seconds = duration_ms // 1000
+        minutes = total_seconds // 60
+        seconds = total_seconds % 60
+        duration = f"{minutes}:{seconds:02d}"
+    else:
+        duration = "Не вказано"
+
+    caption = (
+        f"🎵 <b>{html.escape(title)}</b>\n"
+        f"🎤 Виконавець: {html.escape(artist)}\n"
+        f"💿 Альбом: {html.escape(album)}\n"
+        f"📅 Дата релізу: {html.escape(date)}\n"
+        f"⏱ Тривалість: {duration}\n"
+        f"🎸 Жанр: {html.escape(genre)}"
+    )
+
+    keyboard = types.InlineKeyboardMarkup()
+    if apple_link:
+        keyboard.add(
+            types.InlineKeyboardButton(
+                "Відкрити пісню в Apple Music ↗",
+                url=apple_link
+            )
+        )
+
+    # Надсилаємо обкладинку разом з інформацією
+    if artwork:
+        artwork = artwork.replace("100x100bb", "600x600bb")
+        try:
+            bot.send_photo(
+                chat_id,
+                artwork,
+                caption=caption,
+                parse_mode="HTML",
+                reply_markup=keyboard if apple_link else None
+            )
+        except Exception:
+            bot.send_message(
+                chat_id,
+                caption,
+                parse_mode="HTML",
+                reply_markup=keyboard if apple_link else None
+            )
+    else:
+        bot.send_message(
+            chat_id,
+            caption,
+            parse_mode="HTML",
+            reply_markup=keyboard if apple_link else None
+        )
+
+    # Надсилаємо короткий аудіофрагмент, якщо Apple його надає
+    if preview_url:
+        try:
+            bot.send_audio(
+                chat_id,
+                preview_url,
+                title=title,
+                performer=artist
+            )
+        except Exception:
+            bot.send_message(
+                chat_id,
+                "Аудіофрагмент цієї композиції зараз недоступний."
+            )
+    else:
+        bot.send_message(
+            chat_id,
+            "Аудіофрагмент для цієї композиції не надано Apple."
+        )
 
 
 # Створення головного меню
-def main_menu(user_id):
-    keyboard = types.InlineKeyboardMarkup()
+def create_menu():
+    keyboard = types.ReplyKeyboardMarkup(resize_keyboard=True)
 
-    keyboard.add(
-        types.InlineKeyboardButton(
-            "🎲 Рекомендація", callback_data="recommend"
-        ),
-        types.InlineKeyboardButton(
-            "🎸 За жанром", callback_data="genre"
-        )
-    )
-
-    keyboard.add(
-        types.InlineKeyboardButton(
-            "🎧 За настроєм", callback_data="mood"
-        ),
-        types.InlineKeyboardButton(
-            "🎤 Виконавець", callback_data="artist"
-        )
-    )
-
-    keyboard.add(
-        types.InlineKeyboardButton(
-            "🔎 Схожі виконавці", callback_data="similar"
-        )
-    )
-
-    # Кнопки адміністратора
-    if user_id == ADMIN_ID:
-        keyboard.add(
-            types.InlineKeyboardButton(
-                "➕ Додати пісню", callback_data="add_song"
-            ),
-            types.InlineKeyboardButton(
-                "🗑 Видалити пісню", callback_data="delete_song"
-            )
-        )
+    keyboard.row("🎲 Рекомендація", "🎸 За жанром")
+    keyboard.row("🌙 За настроєм", "🎤 Про виконавця")
+    keyboard.row("✨ Схожі виконавці")
+    keyboard.row("🌐 Пошук музики")
 
     return keyboard
 
 
-# Відправлення меню
-def send_menu(chat_id, user_id):
-    bot.send_message(
-        chat_id,
-        "🎵 Обери, що хочеш зробити:",
-        reply_markup=main_menu(user_id)
+# Форматування інформації про пісню
+def format_song(song):
+    return (
+        f"🎵 <b>{song['title']}</b>\n"
+        f"🎤 Виконавець: {song['artist']}\n"
+        f"🎸 Жанр: {song['genre']}\n"
+        f"🌙 Настрій: {song['mood']}\n"
+        f"💿 Альбом: {song['album']}"
     )
 
 
-# Команда для отримання Telegram ID
-@bot.message_handler(commands=['myid'])
-def myid(message):
-    bot.send_message(
-        message.chat.id,
-        "Твій Telegram ID: " + str(message.from_user.id)
-    )
-
-
-# Команда старту
-@bot.message_handler(commands=['start'])
+# Команда /start
+@bot.message_handler(commands=["start"])
 def start(message):
+    user_steps.pop(message.chat.id, None)
+
     bot.send_message(
         message.chat.id,
-        "Привіт! Я Soundscape 🎵\n"
-        "Твій музичний помічник!\n\n"
-        "Обирай потрібну функцію в меню:",
-        reply_markup=main_menu(message.from_user.id)
+        "Привіт! 🎧\n\n"
+        "Я Soundscape — твій музичний помічник.\n"
+        "Допоможу знаходити нові пісні та виконавців "
+        "відповідно до твоїх музичних уподобань.\n\n"
+        "Обирай, що хочеш зробити!",
+        reply_markup=create_menu()
     )
 
 
-# Обробка натискання кнопок
-@bot.callback_query_handler(func=lambda call: True)
-def button_handler(call):
-    bot.answer_callback_query(call.id)
+# Команда /help
+@bot.message_handler(commands=["help"])
+def help_command(message):
+    bot.send_message(
+        message.chat.id,
+        "📖 <b>Як користуватися Soundscape?</b>\n\n"
+        "/start — відкрити головне меню\n"
+        "/help — переглянути інструкцію\n"
+        "/recommend — отримати випадкову пісню\n\n"
+        "Також ти можеш користуватися кнопками меню:\n"
+        "🎲 отримати рекомендацію\n"
+        "🎸 знайти музику за жанром\n"
+        "🌙 знайти музику за настроєм\n"
+        "🎤 дізнатися про виконавця\n"
+        "✨ знайти схожих виконавців\n"
+        "🌐 знайти музику через iTunes",
+        parse_mode="HTML"
+    )
 
-    chat_id = call.message.chat.id
-    user_id = call.from_user.id
 
-    # Перевірка прав адміністратора
-    if call.data in ["add_song", "delete_song"]:
-        if user_id != ADMIN_ID:
-            bot.answer_callback_query(
-                call.id,
-                "У тебе немає доступу до цієї функції.",
-                show_alert=True
-            )
-            return
+# Команда /recommend
+@bot.message_handler(commands=["recommend"])
+def recommend(message):
+    song = random.choice(music)
+
+    bot.send_message(
+        message.chat.id,
+        "Ось твоя випадкова рекомендація! 🎧\n\n"
+        + format_song(song),
+        parse_mode="HTML"
+    )
+
+
+# Обробка всіх текстових повідомлень
+@bot.message_handler(content_types=["text"])
+def handle_text(message):
+    chat_id = message.chat.id
+    text = message.text.strip()
 
     # Випадкова рекомендація
-    if call.data == "recommend":
-        if music:
-            song = random.choice(music)
+    if text == "🎲 Рекомендація":
+        user_steps.pop(chat_id, None)
 
-            bot.send_message(
-                chat_id,
-                "🎵 Рекомендую послухати:\n\n"
-                + song["title"] + " — " + song["artist"] + "\n"
-                + "Жанр: " + song["genre"] + "\n"
-                + "Настрій: " + song["mood"] + "\n"
-                + "Альбом: " + song["album"],
-                reply_markup=main_menu(user_id)
-            )
-        else:
-            bot.send_message(chat_id, "Бібліотека поки порожня.")
+        song = random.choice(music)
+
+        bot.send_message(
+            chat_id,
+            "Ось що я тобі рекомендую! 🎧\n\n"
+            + format_song(song),
+            parse_mode="HTML"
+        )
 
     # Пошук за жанром
-    elif call.data == "genre":
-        prompt = bot.send_message(
+    elif text == "🎸 За жанром":
+        user_steps[chat_id] = "genre"
+
+        genres = sorted(set(song["genre"] for song in music))
+
+        bot.send_message(
             chat_id,
-            "🎸 Напиши жанр музики.\nНаприклад: Інді-рок"
+            "Напиши жанр, який тебе цікавить:\n\n"
+            + "\n".join(genres)
         )
-        bot.register_next_step_handler(prompt, genre_search)
 
     # Пошук за настроєм
-    elif call.data == "mood":
-        prompt = bot.send_message(
+    elif text == "🌙 За настроєм":
+        user_steps[chat_id] = "mood"
+
+        moods = sorted(set(song["mood"] for song in music))
+
+        bot.send_message(
             chat_id,
-            "🎧 Напиши свій настрій.\nНаприклад: Спокійний"
+            "Який у тебе зараз настрій?\n\n"
+            + "\n".join(moods)
         )
-        bot.register_next_step_handler(prompt, mood_search)
 
     # Інформація про виконавця
-    elif call.data == "artist":
-        prompt = bot.send_message(
+    elif text == "🎤 Про виконавця":
+        user_steps[chat_id] = "artist"
+
+        bot.send_message(
             chat_id,
-            "🎤 Напиши ім'я виконавця.\nНаприклад: Radiohead"
+            "Напиши назву виконавця або гурту."
         )
-        bot.register_next_step_handler(prompt, artist_search)
 
     # Схожі виконавці
-    elif call.data == "similar":
-        prompt = bot.send_message(
+    elif text == "✨ Схожі виконавці":
+        user_steps[chat_id] = "similar"
+
+        bot.send_message(
             chat_id,
-            "🔎 Напиши ім'я виконавця.\nНаприклад: Mitski"
+            "Напиши назву виконавця, який тобі подобається."
         )
-        bot.register_next_step_handler(prompt, similar_search)
 
-    # Додавання пісні
-    elif call.data == "add_song":
-        prompt = bot.send_message(
+    # Пошук музики через iTunes
+    elif text == "🌐 Пошук музики":
+        user_steps[chat_id] = "itunes"
+
+        bot.send_message(
             chat_id,
-            "➕ Додавання нової пісні!\n\n"
-            "Напиши назву пісні:"
+            "🌐 Напиши назву пісні або виконавця для пошуку."
         )
-        bot.register_next_step_handler(prompt, add_artist)
 
-    # Видалення пісні
-    elif call.data == "delete_song":
-        delete_menu(chat_id)
+    # Обробка відповідей користувача
+    elif chat_id in user_steps:
 
-    # Видалення конкретної пісні
-    elif call.data.startswith("delete_"):
-        index = int(call.data.replace("delete_", ""))
+        step = user_steps[chat_id]
 
-        if 0 <= index < len(music):
-            deleted = music.pop(index)
-            save_music()
+        # Пошук за жанром
+        if step == "genre":
+            results = [
+                song for song in music
+                if song["genre"].lower() == text.lower()
+            ]
 
-            bot.send_message(
-                chat_id,
-                "🗑 Пісню видалено:\n"
-                + deleted["title"] + " — " + deleted["artist"],
-                reply_markup=main_menu(user_id)
-            )
-        else:
-            bot.send_message(chat_id, "Такої пісні вже немає.")
+            if results:
+                answer = "🎸 Ось пісні цього жанру:\n\n"
 
-    # Повернення до меню
-    elif call.data == "menu":
-        send_menu(chat_id, user_id)
+                for song in results:
+                    answer += format_song(song) + "\n\n"
+
+                bot.send_message(
+                    chat_id,
+                    answer,
+                    parse_mode="HTML"
+                )
+            else:
+                bot.send_message(
+                    chat_id,
+                    "На жаль, такого жанру поки немає в моїй базі."
+                )
+
+        # Пошук за настроєм
+        elif step == "mood":
+            results = [
+                song for song in music
+                if song["mood"].lower() == text.lower()
+            ]
+
+            if results:
+                answer = "🌙 Музика під твій настрій:\n\n"
+
+                for song in results:
+                    answer += format_song(song) + "\n\n"
+
+                bot.send_message(
+                    chat_id,
+                    answer,
+                    parse_mode="HTML"
+                )
+            else:
+                bot.send_message(
+                    chat_id,
+                    "Не знайшов пісень для такого настрою."
+                )
+
+        # Інформація про виконавця
+        elif step == "artist":
+            artist_info = None
+
+            for name, info in artists.items():
+                if name.lower() == text.lower():
+                    artist_info = info
+                    break
+
+            if artist_info:
+                bot.send_message(chat_id, artist_info)
+            else:
+                bot.send_message(
+                    chat_id,
+                    "Не знайшов цього виконавця у своїй базі."
+                )
+
+        # Пошук схожих виконавців
+        elif step == "similar":
+            artist_songs = [
+                song for song in music
+                if song["artist"].lower() == text.lower()
+            ]
+
+            if artist_songs:
+                artist_genres = [
+                    song["genre"] for song in artist_songs
+                ]
+
+                similar = [
+                    song for song in music
+                    if song["genre"] in artist_genres
+                    and song["artist"].lower() != text.lower()
+                ]
+
+                if similar:
+                    answer = "✨ Можливо, тобі сподобаються:\n\n"
+
+                    for song in similar:
+                        answer += (
+                            f"🎤 {song['artist']} — {song['title']}\n"
+                        )
+
+                    bot.send_message(chat_id, answer)
+                else:
+                    bot.send_message(
+                        chat_id,
+                        "Поки не знайшов схожих виконавців."
+                    )
+            else:
+                bot.send_message(
+                    chat_id,
+                    "Не знайшов цього виконавця у своїй базі."
+                )
+
+        # Пошук через iTunes API
+        elif step == "itunes":
+            try:
+                # Спочатку перевіряємо, чи користувач шукає виконавця
+                artist_results = search_itunes(
+                    text, entity="musicArtist", limit=5
+                )
+
+                found_artist = None
+                for item in artist_results:
+                    artist_name = item.get("artistName", "")
+                    if (
+                        text.lower() in artist_name.lower()
+                        or artist_name.lower() in text.lower()
+                    ):
+                        found_artist = item
+                        break
+
+                if found_artist:
+                    artist_name = found_artist.get(
+                        "artistName", "Невідомий виконавець"
+                    )
+                    artist_link = found_artist.get("artistViewUrl", "")
+                    artist_genre = found_artist.get(
+                        "primaryGenreName", "Не вказано"
+                    )
+                    artist_id = found_artist.get("artistId")
+
+                    answer = (
+                        f"🎤 <b>{html.escape(artist_name)}</b>\n"
+                        f"🎸 Жанр: {html.escape(artist_genre)}\n"
+                        "\n"
+                        "Коротка інформація з каталогу Apple Music. "
+                        "Біографію iTunes API не надає."
+                    )
+
+                    keyboard = types.InlineKeyboardMarkup()
+                    if artist_link:
+                        keyboard.add(
+                            types.InlineKeyboardButton(
+                                "Відкрити виконавця в Apple Music ↗",
+                                url=artist_link
+                            )
+                        )
+
+                    bot.send_message(
+                        chat_id,
+                        answer,
+                        parse_mode="HTML",
+                        reply_markup=keyboard if artist_link else None
+                    )
+
+                    # Отримуємо кілька композицій цього виконавця
+                    artist_tracks = []
+                    if artist_id:
+                        artist_tracks = lookup_artist_songs(artist_id)
+
+                    if not artist_tracks:
+                        artist_tracks = [
+                            track for track in search_itunes(
+                                artist_name, entity="song", limit=10
+                            )
+                            if track.get("artistName", "").lower()
+                            == artist_name.lower()
+                        ][:3]
+
+                    if artist_tracks:
+                        bot.send_message(
+                            chat_id,
+                            "🎵 <b>Кілька пісень виконавця:</b>",
+                            parse_mode="HTML"
+                        )
+                        for track in artist_tracks[:3]:
+                            send_track_result(chat_id, track)
+                    else:
+                        bot.send_message(
+                            chat_id,
+                            "Не вдалося знайти композиції цього виконавця."
+                        )
+
+                else:
+                    # Якщо виконавця не знайдено, шукаємо пісню
+                    tracks = search_itunes(
+                        text, entity="song", limit=10
+                    )
+
+                    # Прибираємо дублікати та залишаємо до 5 результатів
+                    unique_tracks = []
+                    seen_tracks = set()
+
+                    for track in tracks:
+                        track_id = track.get("trackId")
+                        if track_id and track_id not in seen_tracks:
+                            seen_tracks.add(track_id)
+                            unique_tracks.append(track)
+
+                    # Найточніший збіг назви ставимо першим
+                    unique_tracks.sort(
+                        key=lambda track: (
+                            track.get("trackName", "").lower() != text.lower()
+                        )
+                    )
+                    tracks = unique_tracks[:5]
+
+                    if not tracks:
+                        bot.send_message(
+                            chat_id,
+                            "На жаль, нічого не знайдено."
+                        )
+                    else:
+                        bot.send_message(
+                            chat_id,
+                            "🎵 <b>Результати пошуку пісні:</b>",
+                            parse_mode="HTML"
+                        )
+
+                        for track in tracks:
+                            send_track_result(chat_id, track)
+
+            except requests.exceptions.RequestException:
+                bot.send_message(
+                    chat_id,
+                    "Не вдалося підключитися до музичного каталогу. "
+                    "Спробуй пізніше."
+                )
+
+            except (ValueError, TypeError, KeyError):
+                bot.send_message(
+                    chat_id,
+                    "Не вдалося обробити результати пошуку."
+                )
 
 
-# Пошук за жанром
-def genre_search(message):
-    search = message.text.strip().lower() if message.text else ""
+        # Повернення до головного меню
+        user_steps.pop(chat_id, None)
+        bot.send_message(
+            chat_id,
+            "Можеш обрати наступну дію:",
+            reply_markup=create_menu()
+        )
 
-    if search == "/cancel":
-        send_menu(message.chat.id, message.from_user.id)
-        return
-
-    found = []
-
-    for song in music:
-        if search in song["genre"].lower():
-            found.append(song["title"] + " — " + song["artist"])
-
-    if found:
-        result = "🎸 Знайдені пісні:\n\n" + "\n".join(found)
     else:
-        result = "Пісень цього жанру поки немає."
-
-    bot.send_message(
-        message.chat.id,
-        result,
-        reply_markup=main_menu(message.from_user.id)
-    )
-
-
-# Пошук за настроєм
-def mood_search(message):
-    search = message.text.strip().lower() if message.text else ""
-
-    if search == "/cancel":
-        send_menu(message.chat.id, message.from_user.id)
-        return
-
-    found = []
-
-    for song in music:
-        if search in song["mood"].lower():
-            found.append(song["title"] + " — " + song["artist"])
-
-    if found:
-        result = "🎧 Музика під твій настрій:\n\n" + "\n".join(found)
-    else:
-        result = "Пісень для такого настрою поки немає."
-
-    bot.send_message(
-        message.chat.id,
-        result,
-        reply_markup=main_menu(message.from_user.id)
-    )
-
-
-# Інформація про виконавця
-def artist_search(message):
-    search = message.text.strip().lower() if message.text else ""
-
-    if search == "/cancel":
-        send_menu(message.chat.id, message.from_user.id)
-        return
-
-    for name in artists:
-        if search == name.lower():
-            bot.send_message(
-                message.chat.id,
-                "🎤 " + name + "\n\n" + artists[name],
-                reply_markup=main_menu(message.from_user.id)
-            )
-            return
-
-    bot.send_message(
-        message.chat.id,
-        "Не знайшов такого виконавця.",
-        reply_markup=main_menu(message.from_user.id)
-    )
-
-
-# Пошук схожих виконавців
-def similar_search(message):
-    search = message.text.strip().lower() if message.text else ""
-
-    if search == "/cancel":
-        send_menu(message.chat.id, message.from_user.id)
-        return
-
-    for name in similar_artists:
-        if search == name.lower():
-            bot.send_message(
-                message.chat.id,
-                "🎶 Якщо тобі подобається " + name
-                + ", спробуй послухати:\n\n"
-                + similar_artists[name],
-                reply_markup=main_menu(message.from_user.id)
-            )
-            return
-
-    bot.send_message(
-        message.chat.id,
-        "Не знайшов такого виконавця.",
-        reply_markup=main_menu(message.from_user.id)
-    )
-
-
-# Додавання пісні: введення виконавця
-def add_artist(message):
-    if message.text == "/cancel":
-        send_menu(message.chat.id, message.from_user.id)
-        return
-
-    title = message.text.strip()
-
-    if not title:
-        bot.send_message(message.chat.id, "Назва не може бути порожньою.")
-        return
-
-    prompt = bot.send_message(
-        message.chat.id,
-        "🎤 Хто виконавець?"
-    )
-    bot.register_next_step_handler(prompt, add_genre, title)
-
-
-# Введення жанру
-def add_genre(message, title):
-    if message.text == "/cancel":
-        send_menu(message.chat.id, message.from_user.id)
-        return
-
-    artist = message.text.strip()
-
-    prompt = bot.send_message(
-        message.chat.id,
-        "🎸 Який жанр?"
-    )
-    bot.register_next_step_handler(prompt, add_mood, title, artist)
-
-
-# Введення настрою
-def add_mood(message, title, artist):
-    if message.text == "/cancel":
-        send_menu(message.chat.id, message.from_user.id)
-        return
-
-    genre = message.text.strip()
-
-    prompt = bot.send_message(
-        message.chat.id,
-        "🎧 Який настрій передає пісня?"
-    )
-    bot.register_next_step_handler(
-        prompt, add_album, title, artist, genre
-    )
-
-
-# Введення альбому та збереження пісні
-def add_album(message, title, artist, genre):
-    if message.text == "/cancel":
-        send_menu(message.chat.id, message.from_user.id)
-        return
-
-    mood = message.text.strip()
-
-    prompt = bot.send_message(
-        message.chat.id,
-        "💿 З якого альбому ця пісня?"
-    )
-    bot.register_next_step_handler(
-        prompt, save_new_song, title, artist, genre, mood
-    )
-
-
-# Збереження нової пісні
-def save_new_song(message, title, artist, genre, mood):
-    if message.text == "/cancel":
-        send_menu(message.chat.id, message.from_user.id)
-        return
-
-    album = message.text.strip()
-
-    new_song = {
-        "title": title,
-        "artist": artist,
-        "genre": genre,
-        "mood": mood,
-        "album": album
-    }
-
-    music.append(new_song)
-    save_music()
-
-    bot.send_message(
-        message.chat.id,
-        "✅ Пісню успішно додано до бібліотеки!\n\n"
-        + title + " — " + artist + "\n"
-        + "Жанр: " + genre + "\n"
-        + "Настрій: " + mood + "\n"
-        + "Альбом: " + album,
-        reply_markup=main_menu(message.from_user.id)
-    )
-
-
-# Меню видалення пісень
-def delete_menu(chat_id):
-    keyboard = types.InlineKeyboardMarkup()
-
-    if not music:
-        bot.send_message(chat_id, "Бібліотека порожня.")
-        return
-
-    for index, song in enumerate(music):
-        keyboard.add(
-            types.InlineKeyboardButton(
-                song["title"] + " — " + song["artist"],
-                callback_data="delete_" + str(index)
-            )
+        bot.send_message(
+            chat_id,
+            "Скористайся кнопками меню або введи /help."
         )
-
-    keyboard.add(
-        types.InlineKeyboardButton(
-            "⬅️ До меню", callback_data="menu"
-        )
-    )
-
-    bot.send_message(
-        chat_id,
-        "🗑 Обери пісню, яку хочеш видалити:",
-        reply_markup=keyboard
-    )
 
 
 # Запуск бота
-bot.polling(none_stop=True)
+print("Soundscape запущено!")
+bot.infinity_polling()
